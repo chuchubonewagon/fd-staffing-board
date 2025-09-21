@@ -1,0 +1,306 @@
+Build a full stack web app named “FD Staffing Board” using Replit’s platform primitives only.
+
+Goal
+- Visual staffing board for financial due diligence.
+- Six vertical lanes. Landscape cards. Minimalist but colorful UI with gentle gradients.
+- Multiuser for 4 to 5 users with real time updates.
+- Role based permissions: Admin, Scheduler, Viewer.
+- Use Replit Database for storage. No external DB. No Supabase.
+
+Stack
+- Vite + React + TypeScript for the client.
+- Tailwind CSS for styling.
+- Express for HTTP API and static hosting.
+- ws for WebSockets real time pub sub.
+- @replit/database for persistence.
+- bcryptjs for password hashing. cookie-session for sessions.
+- zod for validation. uuid for ids. date-fns for dates. zustand for client state.
+
+Project shape
+- Single repo. Server serves the built client from /dist and exposes REST API at /api and WS at /ws.
+- One Replit run command that builds the client then starts the server.
+
+Package.json scripts
+- "dev": concurrently vite and ts-node-dev server in dev if you prefer. If single port is required, run only Express and mount Vite as middleware in dev.
+- "build": vite build
+- "start": node dist/server/index.js
+
+Directory layout
+- server/
+  - index.ts (Express app + ws server + Replit DB init + routes)
+  - db.ts (typed wrapper around @replit/database with helpers for keys and indexes)
+  - auth.ts (signup, login, logout, session, role guard)
+  - models.ts (TypeScript types and zod schemas)
+  - logic/
+    - projects.ts (CRUD, archive logic)
+    - people.ts (CRUD, availability moves)
+    - assignments.ts (CRUD)
+    - audit.ts (append-only audit log)
+  - wsHub.ts (broadcast event bus)
+  - seed.ts (dev seed data)
+- client/
+  - index.html
+  - src/
+    - main.tsx, App.tsx, routes
+    - pages/Board.tsx, Login.tsx, Signup.tsx
+    - components/
+      - TopBar.tsx
+      - ProjectCard.tsx
+      - PersonCard.tsx
+      - ConnectorLayer.tsx
+      - AddEditPersonModal.tsx
+      - AssignmentModal.tsx
+      - ArchivePanel.tsx
+    - state/
+      - useAuth.ts (auth context)
+      - useBoardStore.ts (zustand for lists and sockets)
+    - lib/
+      - api.ts (fetch helpers)
+      - format.ts (date and labels)
+    - styles via Tailwind
+
+Data model in Replit DB (key-value)
+- Use JSON documents and explicit indexes
+- Keys
+  - users:<id> -> { id, email, name, role, passwordHash, createdAt }
+  - sessions:<sid> -> { userId, createdAt, expiresAt }
+  - projects:<id> -> project object
+  - people:<id> -> person object
+  - assignments:<id> -> assignment object
+  - audit:<ts>:<rand> -> { userId, action, table, itemId, diff, at }
+- Index keys
+  - idx:users -> [userIds]
+  - idx:projects -> [projectIds]
+  - idx:people -> [personIds]
+  - idx:assignments -> [assignmentIds]
+  - idx:assignments_by_project:<projectId> -> [assignmentIds]
+  - idx:assignments_by_person:<personId> -> [assignmentIds]
+  - idx:archived_projects -> [projectIds archived]
+
+Types and enums (TypeScript + zod)
+- Roles: 'Admin' | 'Scheduler' | 'Viewer'
+- ProjectPriority: 'Immediate' | 'NearTerm' | 'Future'
+- ProjectScope: 'Full' | 'Limited'
+- ProjectSide: 'Buy' | 'Sell'
+- AssignmentState: 'Prelim' | 'Final'
+- Employment: 'Permanent' | 'Temporary'
+- AvailabilityKind: 'Immediate' | 'ThisDOW' | 'NextDOW' | 'FullyUtilized'
+- Weekday: 'Monday'..'Sunday'
+
+Project shape
+type Project = {
+  id, clientName, projectName, targetName, partnerName,
+  side, scope, priority, tags: string[], requiredRoles: { role: string, slots: number }[],
+  scheduleBy?: string, kickoffDate?: string,
+  fullyStaffed: boolean, archivedAt?: string, createdAt: string, updatedAt: string
+}
+
+Person shape
+type Person = {
+  id, name, title, employment: Employment,
+  availability: AvailabilityKind, availabilityDOW?: Weekday, availabilityPct: 25|50|75|100,
+  nextAvailableAt?: string, skills: string[], notes?: string, active: boolean,
+  createdAt: string, updatedAt: string
+}
+
+Assignment shape
+type Assignment = {
+  id, projectId, personId, roleOnProject?: string,
+  status: AssignmentState, allocationPct: number,
+  startDate?: string, expectedEnd?: string,
+  createdAt: string, updatedAt: string
+}
+
+Server details
+- Express with cookie-session
+  - cookie name: fd.sid
+  - secure false in dev, true behind HTTPS
+- Auth routes
+  - POST /api/auth/signup {email, name, password}
+    - hash with bcryptjs
+    - store users:<id>, add to idx:users
+    - default role Viewer
+  - POST /api/auth/login {email, password}
+    - verify, set session cookie with sid stored in Replit DB at sessions:<sid> -> { userId, expiresAt }
+  - POST /api/auth/logout clears session
+  - GET /api/auth/me returns { id, email, name, role }
+- Role middleware
+  - requireAuth: checks cookie session and loads user
+  - requireRole('Admin'|'Scheduler'): enforce on mutation routes
+- API routes
+  - GET /api/projects?priority=Immediate|NearTerm|Future&archived=false
+    - list keys projects:* and filter by priority and fullyStaffed false for lanes 1-3
+  - POST /api/projects (Admin or Scheduler)
+  - PATCH /api/projects/:id (Admin or Scheduler)
+  - POST /api/projects/:id/fully-staffed (Admin or Scheduler)
+    - set fullyStaffed true and archivedAt now
+    - run archive logic:
+      - find assignments for project
+      - for each person with employment Temporary and no other active assignment on a non-archived project, set active false
+    - push WS events: project:archived, people:updated, assignments:cleared
+  - GET /api/people?availability=Immediate|NextDOW|FullyUtilized&active=true
+  - POST /api/people (Admin or Scheduler)
+  - PATCH /api/people/:id (Admin or Scheduler)
+  - GET /api/assignments?projectId=... or ?personId=...
+  - POST /api/assignments (Admin or Scheduler)
+  - PATCH /api/assignments/:id (Admin or Scheduler)
+  - DELETE /api/assignments/:id (Admin or Scheduler)
+- Replit DB wrapper (server/db.ts)
+  - get<T>(key) set<T>(key, value) del(key) list(prefix)
+  - helpers: upsertIndex(indexKey, id), removeFromIndex(indexKey, id)
+  - transactional helpers: perform updates in sequence. For 4-5 users and small data this is fine.
+- Audit log (server/logic/audit.ts)
+  - appendAudit(userId, table, action, itemId, diff)
+
+WebSockets
+- wsHub.ts
+  - Create a ws server at /ws. On API mutations, broadcast:
+    - { type: 'project.upsert', project }
+    - { type: 'project.archive', projectId }
+    - { type: 'person.upsert', person }
+    - { type: 'person.remove', personId }
+    - { type: 'assignment.upsert', assignment }
+    - { type: 'assignment.delete', assignmentId }
+  - Client subscribes on connect and updates zustand store. Re-fetch if needed.
+
+Client UI
+- Top bar
+  - Title: FD Staffing Board
+  - Legend: solid line = Final, dotted line = Prelim; circles 25 red, 50 orange, 75 light blue, 100 green
+  - Buttons: Add team member, Toggle archive
+  - Show current user and role
+- Six lanes grid
+  - Fixed width columns 380 px with 16 px gap. Horizontal scroll if narrower.
+  - Lane titles:
+    1 Projects — Future
+    2 Projects — Near-term
+    3 Projects — Immediate
+    4 People — Immediate or This Week
+    5 People — Near-term 1 to 2 weeks
+    6 People — Fully utilized
+- ProjectCard (landscape)
+  - Title: "Client · Project · Target" bold single line
+  - Partner: small grey line "Partner: Name"
+  - Subline: "Side | Scope | Priority: {priority}"
+  - Needs: chips from requiredRoles clips on one line
+  - Tags: chips for Sprint, Complex, WB-Only and "Schedule by: {date}"
+  - Progress bar pinned bottom (compute later, can be stubbed)
+  - Actions: [✎] Edit, [✓] Fully staffed
+  - Right-edge invisible anchor div for connectors
+  - Min height about 92 px
+- PersonCard (landscape)
+  - Left: "Name · Title" single line
+  - Right: availability cluster
+    - circle with 25 50 75 100 and colored borders
+    - label Immediate or This Thu or Next Mon or Fully utilized
+  - Badges row: Permanent green or Temporary amber, plus skill chips and PTO chip if present
+  - Current assignments list (0-2 rows): "Label" right side "Ends {date} · {pct}%"
+  - Left-edge invisible anchor for connectors
+  - Min height about 90 px
+- ConnectorLayer
+  - Absolute SVG overlay across the scroll container
+  - For each assignment draw cubic Bezier between project anchor and person anchor
+  - Dotted 2 px for Prelim. Solid 3 px for Final. Tiny midpoint label "Role • Prelim|Final"
+  - Redraw on window resize and scroll and on WS events
+
+Drag and drop
+- Use dnd-kit
+- Projects
+  - Drag within project lanes. On drop update project.priority to lane target
+- People
+  - Drag within people lanes. On drop update person.availability and availabilityDOW if needed
+- Assignment
+  - Drag a PersonCard onto a ProjectCard
+  - Open AssignmentModal: role_on_project select or free text, status default Prelim, allocation_pct default 100, start_date default today, expected_end optional
+  - On save insert assignment
+  - If allocation_pct 100 set person availability FullyUtilized and availabilityPct 100
+  - Show connector. Broadcast WS event
+
+Archive workflow
+- On ProjectCard [✓ Fully staffed]
+  - Confirm dialog
+  - PATCH project to fullyStaffed true, set archivedAt now
+  - For each temp assigned only to this project set active false
+  - Remove connectors and move card to ArchivePanel below the board
+  - Permanent people remain on right and get "Assigned: {Project} • Final" appended in their card history list
+- ArchivePanel
+  - Collapsible panel under board
+  - List archived projects with reduced opacity and no actions
+  - Optional Unarchive for Admin sets fullyStaffed false and clears archivedAt
+
+Auth pages
+- /login and /signup
+  - Signup: email name password. On success set role Viewer. Show prompt to ask an Admin to upgrade to Scheduler or Admin
+  - Login sets session cookie
+- Client guards
+  - If not logged in redirect to /login
+  - Role gate: hide drag handles and edit actions for Viewer
+
+Validation
+- Use zod on server and client for payloads
+- Sanitize strings to avoid injection into JSON
+
+Indexing and queries on Replit DB
+- Small dataset. It is acceptable to list keys by prefix and filter in memory
+- For assignments by project or person maintain index arrays as noted for O(1) lookups
+
+Seed data
+- Create small seed at server/seed.ts and run automatically on first boot if there are zero users
+- Users
+  - Admin: admin@example.com password admin123 name “Admin User” role Admin
+  - Scheduler: sched@example.com password sched123 role Scheduler
+  - Viewer: view@example.com password view123 role Viewer
+- Projects
+  - Immediate: Acme Capital · Project A · Target Alpha partner Jamie Lee Buy Full tags Sprint WB-Only needs Manager 1 Senior Associate 2 scheduleBy 2025-08-29 id proj-acme
+  - NearTerm: Beta Partners · Project B · Target Beta partner Miguel Santos Sell Limited tag Complex needs Supervisor 1 Associate 2 scheduleBy 2025-09-12 id proj-beta
+  - Future: Zeta Equity · Project Z · Target Zulu partner Priya Mehta Buy Full tag WB-Only needs Manager 1 Associate 2 scheduleBy 2025-09-30 id proj-zeta
+- People
+  - Lane 4: Alex Chen · Manager Permanent 75 Immediate skills Veteran NetSuite id p1
+  - Lane 4: Riya Kumar · Associate Permanent 50 Immediate id p5
+  - Lane 5: Sam Park · Senior Associate Permanent 50 ThisDOW Thursday current Legacy Y Tail Ends 2025-08-31 20 percent id p2
+  - Lane 5: Taylor Wu · Senior Associate Temporary 100 NextDOW Monday chips SaaS PTO 2025-09-15 to 2025-09-19 id p3
+  - Lane 6: Jordan Lee · Supervisor Permanent 25 FullyUtilized chip Carve-out id p4
+  - Lane 6: Morgan Diaz · Senior Associate Temporary 75 FullyUtilized chip Audit crossover id p6
+- Assignments
+  - proj-acme ↔ p1 Final role Manager
+  - proj-acme ↔ p2 Prelim role Senior Associate
+  - proj-acme ↔ p3 Prelim role Senior Associate
+  - proj-beta ↔ p4 Final role Supervisor
+  - proj-beta ↔ p5 Prelim role Associate
+  - proj-beta ↔ p6 Prelim role Senior Associate
+
+Tailwind theme
+- Gradient headers
+  - Projects Future: violet to sky
+  - Projects Near-term: orange to pink
+  - Projects Immediate: red to rose
+  - People Immediate: teal to cyan
+  - People Near-term: sky to green
+  - People Fully utilized: gray to slate
+- Cards: white background, soft shadow, 12 px radius, min height 90 to 100 px, single line text with ellipsis
+- Partner line: 12 px grey
+- Availability circle border colors: 25 red, 50 orange, 75 light blue, 100 green. Add aria-labels
+
+Connector math
+- Each card renders a ref to a 0x0 anchor div at its edge
+- ConnectorLayer queries DOM rects, computes cubic Bezier path
+- Redraw on scroll and resize and on WS events
+
+Security notes
+- All mutation routes protected by requireRole Admin or Scheduler
+- Passwords hashed with bcryptjs
+- Session cookie httpOnly. In dev set secure false. In prod use secure true
+- Since Replit DB has no RLS, do not trust client. Validate and authorize on server for every write
+
+Testing checklist
+- Open two browsers logged as different users. Drag a person between lanes and see it update live in the other window
+- Drag a person onto a project. Create Prelim assignment. Connector dotted. Toggle to Final and see solid
+- Click Fully staffed on a project with a temp attached. Project moves to Archive. Temp with only that assignment disappears. Permanent people remain and get “Assigned: … • Final”
+- Login as Viewer and verify no drag or edit
+- Confirm audit entries created for inserts and updates
+
+Deliverables
+- Complete working Replit app using only Replit Database. One run command. Client and server code with types and zod validation. Seed data included. README with run instructions.
+
+Extra credit
+- Add presence via a lightweight set key sessions:presence:<userId> with TTL update every 20 seconds. Show online avatars in top bar.
